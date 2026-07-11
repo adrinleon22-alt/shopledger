@@ -3,7 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="ShopLedger — simple bookkeeping for small retail shops. Track sales, expenses, profit, and customer credit (udhaar)." />
   <title>ShopLedger</title>
+
+  <!-- Inter from Google Fonts. preconnect = open the connection early
+       so the font request is faster. display=swap = show fallback font
+       immediately, swap to Inter when ready (avoids invisible text). -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -13,7 +22,7 @@
   </header>
 
   <main>
-    <section class="dashboard">
+    <section class="dashboard" aria-label="Monthly summary">
       <div class="card">
         <h2>Sales</h2>
         <p class="number" id="total-sales">—</p>
@@ -31,82 +40,87 @@
         <p class="number" id="udhaar">—</p>
       </div>
     </section>
-  </main>
-<section class="actions">
+
+    <section class="actions" aria-label="Actions">
       <button id="open-sale-modal" class="primary-btn">+ Add Sale</button>
       <button id="open-expense-modal" class="primary-btn">+ Add Expense</button>
       <button id="open-customers-modal" class="primary-btn">View Customers</button>
     </section>
+  </main>
 
-    <div id="sale-modal" class="modal hidden">
-      <div class="modal-content">
-        <header class="modal-header">
-          <h2>Add Sale</h2>
-          <button class="close-btn" data-modal="sale-modal">&times;</button>
-        </header>
-        <form id="sale-form">
-          <label>
-            Item
-            <input type="text" name="item" required />
-            <span class="error" id="sale-item-error"></span>
-          </label>
-          <label>
-            Quantity
-            <input type="number" name="quantity" min="1" required />
-            <span class="error" id="sale-quantity-error"></span>
-          </label>
-          <label>
-            Price (₹)
-            <input type="number" name="price" min="0.01" step="0.01" required />
-            <span class="error" id="sale-price-error"></span>
-          </label>
-          <label>
-            Customer ID (optional)
-            <input type="number" name="customer_id" min="1" />
-            <span class="error" id="sale-customer-error"></span>
-          </label>
-          <button type="submit" class="submit-btn">Save</button>
-        </form>
-      </div>
-    </div>
+  <!-- Modals live at the end of <body> on purpose: they overlay the whole
+       page, so semantically they aren't part of <main>'s content flow. -->
 
-    <div id="expense-modal" class="modal hidden">
-      <div class="modal-content">
-        <header class="modal-header">
-          <h2>Add Expense</h2>
-          <button class="close-btn" data-modal="expense-modal">&times;</button>
-        </header>
-        <form id="expense-form">
-          <label>
-            Category
-            <input type="text" name="category" required />
-            <span class="error" id="expense-category-error"></span>
-          </label>
-          <label>
-            Amount (₹)
-            <input type="number" name="amount" min="0.01" step="0.01" required />
-            <span class="error" id="expense-amount-error"></span>
-          </label>
-          <label>
-            Supplier (optional)
-            <input type="text" name="supplier" />
-            <span class="error" id="expense-supplier-error"></span>
-          </label>
-          <button type="submit" class="submit-btn">Save</button>
-        </form>
-      </div>
-    </div>
-    <div id="customers-modal" class="modal hidden">
-  <div class="modal-content customers-modal-content">
-    <header class="modal-header">
-      <h2>Customers</h2>
-      <button class="close-btn" data-modal="customers-modal">&times;</button>
-    </header>
-    <div id="customers-list">
-      Loading...
+  <div id="sale-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sale-modal-title">
+    <div class="modal-content">
+      <header class="modal-header">
+        <h2 id="sale-modal-title">Add Sale</h2>
+        <button class="close-btn" data-modal="sale-modal" aria-label="Close dialog">&times;</button>
+      </header>
+      <form id="sale-form">
+        <label>
+          Item
+          <input type="text" name="item" required />
+          <span class="error" id="sale-item-error"></span>
+        </label>
+        <label>
+          Quantity
+          <input type="number" name="quantity" min="1" required />
+          <span class="error" id="sale-quantity-error"></span>
+        </label>
+        <label>
+          Price (₹)
+          <input type="number" name="price" min="0.01" step="0.01" required />
+          <span class="error" id="sale-price-error"></span>
+        </label>
+        <label>
+          Customer ID (optional)
+          <input type="number" name="customer_id" min="1" />
+          <span class="error" id="sale-customer-error"></span>
+        </label>
+        <button type="submit" class="submit-btn">Save</button>
+      </form>
     </div>
   </div>
-</div>
+
+  <div id="expense-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="expense-modal-title">
+    <div class="modal-content">
+      <header class="modal-header">
+        <h2 id="expense-modal-title">Add Expense</h2>
+        <button class="close-btn" data-modal="expense-modal" aria-label="Close dialog">&times;</button>
+      </header>
+      <form id="expense-form">
+        <label>
+          Category
+          <input type="text" name="category" required />
+          <span class="error" id="expense-category-error"></span>
+        </label>
+        <label>
+          Amount (₹)
+          <input type="number" name="amount" min="0.01" step="0.01" required />
+          <span class="error" id="expense-amount-error"></span>
+        </label>
+        <label>
+          Supplier (optional)
+          <input type="text" name="supplier" />
+          <span class="error" id="expense-supplier-error"></span>
+        </label>
+        <button type="submit" class="submit-btn">Save</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="customers-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="customers-modal-title">
+    <div class="modal-content customers-modal-content">
+      <header class="modal-header">
+        <h2 id="customers-modal-title">Customers</h2>
+        <button class="close-btn" data-modal="customers-modal" aria-label="Close dialog">&times;</button>
+      </header>
+      <div id="customers-list">
+        Loading...
+      </div>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

@@ -1,4 +1,6 @@
 import os
+import sys
+from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from contextlib import contextmanager
@@ -11,10 +13,17 @@ from datetime import datetime
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from openpyxl import Workbook
+load_dotenv()
 
 app = FastAPI()
 
-DATABASE_URL = os.environ["DATABASE_URL"]
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    sys.exit(
+        "ERROR: DATABASE_URL is not set.\n"
+        "Locally: create a .env file with DATABASE_URL=postgresql://...\n"
+        "In production: set it in your Render dashboard."
+    )
 
 SHOP_NAME = "ALVA'S Hardware"
 SHOP_ADDRESS = "123 Main Road, Bengaluru, KA"

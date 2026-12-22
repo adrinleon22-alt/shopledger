@@ -91,3 +91,44 @@
 **Reasoning:** Sales and expenses share enough structural similarity (both are money events with a date, description, and amount) that aliasing them into a common five-column shape is cheap. Once aliased, SQLite combines and sorts the rows itself — in C, which is faster than Python sorting — and returns a single result set. The endpoint code then just iterates and writes rows, no manual merging or sorting logic needed.
 
 **Tradeoff:** `UNION ALL` requires both halves to have identical column shapes. We had to alias columns (`item AS description`, `category AS description`) and hardcode placeholder values (`0 AS amount_in` on expense rows, `0 AS amount_out` on sale rows). If the two tables had wildly different shapes — say expenses had 12 columns and sales had 3 — this aliasing would become unwieldy, and two natural queries with Python merging would be cleaner.
+---
+
+## ADR-011: NUMERIC and Decimal for money
+
+**Decision:** Money is `NUMERIC` in PostgreSQL and `Decimal` in Python. It used to be `REAL` and `float`.
+
+**Reasoning:** `REAL` keeps about 6 to 7 significant digits, so ₹1234567.89 was stored as 1234567.90. Binary floats also can't represent 0.10 exactly, so instalments that should clear a debt could leave a tiny remainder.
+
+**Tradeoff:** Changing the column types needed a real migration. Digits that `REAL` had already dropped can't be recovered.
+---
+
+## ADR-012: Sum payments per sale before joining
+
+**Decision:** Every balance is built from one query, `SALE_BALANCES`, which returns one row per sale with its paid amount.
+
+**Reasoning:** Joining sales to payments repeats the sale once per payment, so `SUM(sales.total)` counted it several times. `SUM(DISTINCT sales.total)` hid that but merged two different sales with the same total. Summing payments per sale first avoids both. Using one definition also means the customer list, the customer page and the dashboard can't disagree.
+---
+
+## ADR-013: Lock the sale row for anything that depends on its balance
+
+**Decision:** Recording a payment, editing a sale and deleting a sale first run `SELECT ... FOR UPDATE` on that sale.
+
+**Reasoning:** "Read the balance, then insert" is a race: two requests could both see ₹100 owed and both insert ₹100. With the lock, the second waits and then sees the first payment. This keeps the rule in the API layer (ADR-007) but makes it safe under concurrency.
+
+**Tradeoff:** Requests for the same sale run one at a time. Different sales don't block each other.
+---
+
+## ADR-014: Payments block deletes (replaces the CASCADE in ADR-006)
+
+**Decision:** `payments.sale_id` is `ON DELETE RESTRICT`, and the API answers 409 when a sale with payments is deleted.
+
+**Reasoning:** A payment records money that was really received, so deleting a sale must not erase it.
+---
+
+## ADR-015: Alembic instead of init_db()
+
+**Decision:** The schema is changed by Alembic migrations that run before the app starts.
+
+**Reasoning:** `CREATE TABLE IF NOT EXISTS` skips existing tables, so it can't change a column. Migration 0001 matches the old `init_db()` and does nothing on an existing database, which lets old and new databases follow the same path.
+
+**Tradeoff:** Deployment has one extra step.

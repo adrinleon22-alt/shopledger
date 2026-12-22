@@ -2,14 +2,16 @@ import os
 import sys
 from dotenv import load_dotenv
 import psycopg2
+from psycopg2 import errors
 from psycopg2.extras import RealDictCursor
 from contextlib import contextmanager
+from decimal import Decimal
 from io import BytesIO
+from typing import Annotated
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from datetime import datetime
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from openpyxl import Workbook
@@ -29,6 +31,29 @@ SHOP_NAME = "ALVA'S Hardware"
 SHOP_ADDRESS = "123 Main Road, Bengaluru, KA"
 SHOP_PHONE = "+91 9876543210"
 SHOP_GSTIN = "29ABCDE1234F1Z5"
+SHOP_TZ = "Asia/Kolkata"  # months and receipt dates follow the shop's clock, not UTC
+
+# One row per sale with the amount paid so far. Payments are summed per sale
+# BEFORE anything else is joined or summed: joining raw payments repeats the
+# sale's total once per payment, which is how the balances used to go wrong.
+SALE_BALANCES = """
+    SELECT s.id, s.customer_id, s.item, s.total, s.created_at,
+           COALESCE(SUM(p.amount), 0) AS paid
+    FROM sales s
+    LEFT JOIN payments p ON p.sale_id = s.id
+    GROUP BY s.id
+"""
+
+# Half-open range [start of month, start of next month) in the shop's timezone.
+# Used with the parameters from month_params().
+IN_MONTH = """
+    created_at >= %(start)s::timestamp AT TIME ZONE %(tz)s
+    AND created_at < (%(start)s::timestamp + INTERVAL '1 month') AT TIME ZONE %(tz)s
+"""
+
+
+def month_params(month: str) -> dict:
+    return {"start": f"{month}-01", "tz": SHOP_TZ}
 
 
 @contextmanager
@@ -40,79 +65,22 @@ def get_conn():
         conn.close()
 
 
-def init_db():
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS customers (
-                    id          SERIAL PRIMARY KEY,
-                    name        TEXT    NOT NULL,
-                    phone       TEXT,
-                    created_at  TEXT    NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS sales (
-                    id          SERIAL PRIMARY KEY,
-                    item        TEXT    NOT NULL,
-                    quantity    INTEGER NOT NULL,
-                    price       REAL    NOT NULL,
-                    total       REAL    NOT NULL,
-                    customer_id INTEGER REFERENCES customers(id),
-                    created_at  TEXT    NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS expenses (
-                    id          SERIAL PRIMARY KEY,
-                    category    TEXT    NOT NULL,
-                    amount      REAL    NOT NULL,
-                    supplier    TEXT,
-                    created_at  TEXT    NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS payments (
-                    id       SERIAL PRIMARY KEY,
-                    sale_id  INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
-                    amount   REAL    NOT NULL,
-                    paid_at  TEXT    NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id            SERIAL PRIMARY KEY,
-                    username      TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    role          TEXT NOT NULL CHECK (role IN ('owner', 'employee')),
-                    is_active     BOOLEAN NOT NULL DEFAULT true,
-                    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    expires_at TIMESTAMPTZ NOT NULL
-                )
-            """)
-        conn.commit()
-
-
-init_db()
+# Decimal, not float: rupees and paise must add up exactly.
+Money = Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2)]
+RowId = Annotated[int, Field(gt=0, le=2_147_483_647)]  # Postgres INTEGER range
+Month = Annotated[str, Query(pattern=r"^20\d{2}-(0[1-9]|1[0-2])$")]
 
 
 class SaleCreate(BaseModel):
     item: str = Field(min_length=1, max_length=100)
-    quantity: int = Field(gt=0)
-    price: float = Field(gt=0)
-    customer_id: int | None = None
+    quantity: int = Field(gt=0, le=100_000)
+    price: Money
+    customer_id: RowId | None = None  # None = cash sale, set = udhaar
 
 
 class ExpenseCreate(BaseModel):
     category: str = Field(min_length=1, max_length=100)
-    amount: float = Field(gt=0)
+    amount: Money
     supplier: str | None = None
 
 
@@ -122,8 +90,8 @@ class CustomerCreate(BaseModel):
 
 
 class PaymentCreate(BaseModel):
-    sale_id: int
-    amount: float = Field(gt=0)
+    sale_id: RowId
+    amount: Money
 
 
 @app.get("/sales")
@@ -138,20 +106,21 @@ def get_sales():
 @app.post("/sales", status_code=201)
 def create_sale(sale: SaleCreate):
     total = sale.quantity * sale.price
-    created_at = datetime.utcnow().isoformat()
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO sales (item, quantity, price, total, customer_id, created_at) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (sale.item, sale.quantity, sale.price, total, sale.customer_id, created_at)
-            )
-            new_id = cur.fetchone()["id"]
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO sales (item, quantity, price, total, customer_id)
+                    VALUES (%s, %s, %s, %s, %s) RETURNING *
+                    """,
+                    (sale.item, sale.quantity, sale.price, total, sale.customer_id)
+                )
+            except errors.ForeignKeyViolation:
+                raise HTTPException(status_code=404, detail="Customer not found")
+            created = cur.fetchone()
         conn.commit()
-    return {
-        "id": new_id, "item": sale.item, "quantity": sale.quantity,
-        "price": sale.price, "total": total, "customer_id": sale.customer_id,
-        "created_at": created_at,
-    }
+    return dict(created)
 
 
 @app.get("/expenses")
@@ -165,29 +134,25 @@ def get_expenses():
 
 @app.post("/expenses", status_code=201)
 def create_expense(expense: ExpenseCreate):
-    created_at = datetime.utcnow().isoformat()
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO expenses (category, amount, supplier, created_at) VALUES (%s, %s, %s, %s) RETURNING id",
-                (expense.category, expense.amount, expense.supplier, created_at)
+                "INSERT INTO expenses (category, amount, supplier) VALUES (%s, %s, %s) RETURNING *",
+                (expense.category, expense.amount, expense.supplier)
             )
-            new_id = cur.fetchone()["id"]
+            created = cur.fetchone()
         conn.commit()
-    return {
-        "id": new_id, "category": expense.category, "amount": expense.amount,
-        "supplier": expense.supplier, "created_at": created_at,
-    }
+    return dict(created)
 
 
 @app.get("/summary")
-def get_summary(month: str = Query(..., pattern=r"^\d{4}-\d{2}$")):
-    pattern = f"{month}%"
+def get_summary(month: Month):
+    params = month_params(month)
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COALESCE(SUM(total), 0) AS total FROM sales WHERE created_at LIKE %s", (pattern,))
+            cur.execute(f"SELECT COALESCE(SUM(total), 0) AS total FROM sales WHERE {IN_MONTH}", params)
             total_sales = cur.fetchone()["total"]
-            cur.execute("SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE created_at LIKE %s", (pattern,))
+            cur.execute(f"SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE {IN_MONTH}", params)
             total_expenses = cur.fetchone()["total"]
     return {
         "month": month, "total_sales": total_sales,
@@ -195,15 +160,31 @@ def get_summary(month: str = Query(..., pattern=r"^\d{4}-\d{2}$")):
     }
 
 
+def lock_sale(cur, sale_id: int) -> dict:
+    """Lock one sale until the transaction ends and return it with its paid amount.
+
+    Every write that depends on "how much is paid" goes through here, so two
+    requests for the same sale run one after the other instead of both reading
+    the old balance.
+    """
+    cur.execute("SELECT * FROM sales WHERE id = %s FOR UPDATE", (sale_id,))
+    sale = cur.fetchone()
+    if sale is None:
+        raise HTTPException(status_code=404, detail="Sale not found")
+    # Separate statement on purpose: it must run after the lock is held,
+    # otherwise it could miss a payment committed while we were waiting.
+    cur.execute("SELECT COALESCE(SUM(amount), 0) AS paid FROM payments WHERE sale_id = %s", (sale_id,))
+    return {**sale, "paid": cur.fetchone()["paid"]}
+
+
 @app.delete("/sales/{sale_id}", status_code=204)
 def delete_sale(sale_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
+            if lock_sale(cur, sale_id)["paid"] > 0:
+                raise HTTPException(status_code=409, detail="Sale has payments recorded and cannot be deleted")
             cur.execute("DELETE FROM sales WHERE id = %s", (sale_id,))
-            rowcount = cur.rowcount
         conn.commit()
-    if rowcount == 0:
-        raise HTTPException(status_code=404, detail="Sale not found")
 
 
 @app.delete("/expenses/{expense_id}", status_code=204)
@@ -222,18 +203,24 @@ def update_sale(sale_id: int, sale: SaleCreate):
     total = sale.quantity * sale.price
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE sales SET item = %s, quantity = %s, price = %s, total = %s WHERE id = %s",
-                (sale.item, sale.quantity, sale.price, total, sale_id)
-            )
-            rowcount = cur.rowcount
+            current = lock_sale(cur, sale_id)
+            if total < current["paid"]:
+                raise HTTPException(status_code=409, detail=f"Total cannot be less than the {current['paid']} already paid")
+            if current["paid"] > 0 and sale.customer_id != current["customer_id"]:
+                raise HTTPException(status_code=409, detail="Customer cannot be changed after a payment is recorded")
+            try:
+                cur.execute(
+                    """
+                    UPDATE sales SET item = %s, quantity = %s, price = %s, total = %s, customer_id = %s
+                    WHERE id = %s RETURNING *
+                    """,
+                    (sale.item, sale.quantity, sale.price, total, sale.customer_id, sale_id)
+                )
+            except errors.ForeignKeyViolation:
+                raise HTTPException(status_code=404, detail="Customer not found")
+            updated = cur.fetchone()
         conn.commit()
-    if rowcount == 0:
-        raise HTTPException(status_code=404, detail="Sale not found")
-    return {
-        "id": sale_id, "item": sale.item, "quantity": sale.quantity,
-        "price": sale.price, "total": total,
-    }
+    return dict(updated)
 
 
 @app.put("/expenses/{expense_id}")
@@ -256,33 +243,28 @@ def update_expense(expense_id: int, expense: ExpenseCreate):
 
 @app.post("/customers", status_code=201)
 def create_customer(customer: CustomerCreate):
-    created_at = datetime.utcnow().isoformat()
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO customers (name, phone, created_at) VALUES (%s, %s, %s) RETURNING id",
-                (customer.name, customer.phone, created_at)
+                "INSERT INTO customers (name, phone) VALUES (%s, %s) RETURNING *",
+                (customer.name, customer.phone)
             )
-            new_id = cur.fetchone()["id"]
+            created = cur.fetchone()
         conn.commit()
-    return {
-        "id": new_id, "name": customer.name,
-        "phone": customer.phone, "created_at": created_at,
-    }
+    return dict(created)
 
 
 @app.get("/customers")
 def get_customers():
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 
-                    customers.id, customers.name, customers.phone,
-                    COALESCE(SUM(DISTINCT sales.total), 0) - COALESCE(SUM(payments.amount), 0) AS outstanding_balance
-                FROM customers
-                LEFT JOIN sales ON sales.customer_id = customers.id
-                LEFT JOIN payments ON payments.sale_id = sales.id
-                GROUP BY customers.id
+            cur.execute(f"""
+                SELECT c.id, c.name, c.phone,
+                       COALESCE(SUM(b.total - b.paid), 0) AS outstanding_balance
+                FROM customers c
+                LEFT JOIN ({SALE_BALANCES}) b ON b.customer_id = c.id
+                GROUP BY c.id
+                ORDER BY c.name, c.id
             """)
             customers = cur.fetchall()
     return {"customers": [dict(c) for c in customers]}
@@ -290,44 +272,35 @@ def get_customers():
 
 @app.post("/payments", status_code=201)
 def create_payment(payment: PaymentCreate):
-    paid_at = datetime.utcnow().isoformat()
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT total FROM sales WHERE id = %s", (payment.sale_id,))
-            sale = cur.fetchone()
-            if sale is None:
-                raise HTTPException(status_code=404, detail="Sale not found")
-            sale_total = sale["total"]
-
-            cur.execute("SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE sale_id = %s", (payment.sale_id,))
-            existing_paid = cur.fetchone()["total"]
-
-            if existing_paid + payment.amount > sale_total:
-                remaining = sale_total - existing_paid
+            sale = lock_sale(cur, payment.sale_id)
+            if sale["customer_id"] is None:
+                raise HTTPException(status_code=400, detail="Cash sales are already paid")
+            remaining = sale["total"] - sale["paid"]
+            if payment.amount > remaining:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Payment exceeds remaining debt. Remaining: {remaining}"
                 )
 
             cur.execute(
-                "INSERT INTO payments (sale_id, amount, paid_at) VALUES (%s, %s, %s) RETURNING id",
-                (payment.sale_id, payment.amount, paid_at)
+                "INSERT INTO payments (sale_id, amount) VALUES (%s, %s) RETURNING *",
+                (payment.sale_id, payment.amount)
             )
-            new_id = cur.fetchone()["id"]
+            created = cur.fetchone()
         conn.commit()
-    return {"id": new_id, "sale_id": payment.sale_id, "amount": payment.amount, "paid_at": paid_at}
+    return dict(created)
 
 
 @app.get("/udhaar/total")
 def get_total_udhaar():
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 
-                    COALESCE(SUM(sales.total), 0) - COALESCE(SUM(payments.amount), 0) AS total_udhaar
-                FROM sales
-                LEFT JOIN payments ON payments.sale_id = sales.id
-                WHERE sales.customer_id IS NOT NULL
+            cur.execute(f"""
+                SELECT COALESCE(SUM(total - paid), 0) AS total_udhaar
+                FROM ({SALE_BALANCES}) b
+                WHERE customer_id IS NOT NULL
             """)
             result = cur.fetchone()
     return {"total_udhaar": result["total_udhaar"]}
@@ -343,15 +316,7 @@ def get_customer_balance(customer_id: int):
                 raise HTTPException(status_code=404, detail="Customer not found")
 
             cur.execute(
-                """
-                SELECT 
-                    sales.id, sales.item, sales.total, sales.created_at,
-                    COALESCE(SUM(payments.amount), 0) AS amount_paid
-                FROM sales
-                LEFT JOIN payments ON payments.sale_id = sales.id
-                WHERE sales.customer_id = %s
-                GROUP BY sales.id
-                """,
+                f"SELECT * FROM ({SALE_BALANCES}) b WHERE customer_id = %s ORDER BY created_at, id",
                 (customer_id,)
             )
             sales_rows = cur.fetchall()
@@ -359,11 +324,11 @@ def get_customer_balance(customer_id: int):
     sales = []
     outstanding_balance = 0
     for row in sales_rows:
-        pending = row["total"] - row["amount_paid"]
+        pending = row["total"] - row["paid"]
         outstanding_balance += pending
         sales.append({
             "sale_id": row["id"], "item": row["item"], "total": row["total"],
-            "amount_paid": row["amount_paid"], "amount_pending": pending,
+            "amount_paid": row["paid"], "amount_pending": pending,
             "created_at": row["created_at"],
         })
 
@@ -378,7 +343,10 @@ def get_customer_balance(customer_id: int):
 def get_sale_receipt(sale_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM sales WHERE id = %s", (sale_id,))
+            cur.execute(
+                "SELECT *, to_char(created_at AT TIME ZONE %s, 'YYYY-MM-DD') AS sale_date FROM sales WHERE id = %s",
+                (SHOP_TZ, sale_id)
+            )
             sale = cur.fetchone()
             if sale is None:
                 raise HTTPException(status_code=404, detail="Sale not found")
@@ -392,7 +360,7 @@ def get_sale_receipt(sale_id: int):
             amount_paid = cur.fetchone()["total"]
 
     amount_pending = sale["total"] - amount_paid
-    if amount_pending == 0:
+    if sale["customer_id"] is None or amount_pending == 0:  # no customer = cash sale
         status = "PAID"
     elif amount_paid == 0:
         status = "UNPAID (UDHAAR)"
@@ -415,7 +383,7 @@ def get_sale_receipt(sale_id: int):
     pdf.setFont("Helvetica-Bold", 12)
     pdf.drawString(50, y, f"Receipt #{sale['id']}")
     pdf.setFont("Helvetica", 10)
-    pdf.drawString(width - 200, y, f"Date: {sale['created_at'][:10]}")
+    pdf.drawString(width - 200, y, f"Date: {sale['sale_date']}")
 
     if customer is not None:
         y -= 25
@@ -461,26 +429,23 @@ def get_sale_receipt(sale_id: int):
 
 
 @app.get("/export/ledger")
-def export_ledger(month: str = Query(..., pattern=r"^\d{4}-\d{2}$")):
-    pattern = f"{month}%"
+def export_ledger(month: Month):
+    params = month_params(month)
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT 
-                    created_at AS date, 'Sale' AS type, item AS description,
-                    total AS amount_in, 0 AS amount_out
-                FROM sales
-                WHERE created_at LIKE %s
-                UNION ALL
-                SELECT 
-                    created_at AS date, 'Expense' AS type, COALESCE(supplier, category) AS description,
-                    0 AS amount_in, amount AS amount_out
-                FROM expenses
-                WHERE created_at LIKE %s
-                ORDER BY date
+                f"""
+                SELECT to_char(created_at AT TIME ZONE %(tz)s, 'YYYY-MM-DD') AS date, type, description, amount_in, amount_out
+                FROM (
+                    SELECT created_at, 'Sale' AS type, item AS description, total AS amount_in, 0 AS amount_out
+                    FROM sales WHERE {IN_MONTH}
+                    UNION ALL
+                    SELECT created_at, 'Expense', COALESCE(supplier, category), 0, amount
+                    FROM expenses WHERE {IN_MONTH}
+                ) entries
+                ORDER BY created_at
                 """,
-                (pattern, pattern)
+                params
             )
             rows = cur.fetchall()
 
@@ -492,7 +457,7 @@ def export_ledger(month: str = Query(..., pattern=r"^\d{4}-\d{2}$")):
     total_in = 0
     total_out = 0
     for row in rows:
-        ws.append([row["date"][:10], row["type"], row["description"], row["amount_in"], row["amount_out"]])
+        ws.append([row["date"], row["type"], row["description"], row["amount_in"], row["amount_out"]])
         total_in += row["amount_in"]
         total_out += row["amount_out"]
     ws.append([])
